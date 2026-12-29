@@ -1,4 +1,10 @@
-"""Errors raised when the model gives no usable vacancy."""
+"""Errors raised when the model gives no usable vacancy, and the format of validation errors."""
+
+
+def format_error(location: tuple[int | str, ...], message: str, root: str) -> str:
+    """Return a line such as `requiredSkills[2]: message`; `root` stands for an empty location."""
+    path = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in location)
+    return f"{path.removeprefix('.') or root}: {message.removeprefix('Value error, ')}"
 
 
 class NoModelAnswerError(Exception):

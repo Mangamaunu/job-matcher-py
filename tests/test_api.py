@@ -1,17 +1,24 @@
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Iterator
+from typing import Any
 
 import httpx2
 import pytest
+from anthropic import APIConnectionError, APIError, APIStatusError, APITimeoutError, AsyncAnthropic
 from pydantic import ValidationError
 
-from job_matcher.api import app, get_parser
+from job_matcher.api import app, get_parser, get_settings
+from job_matcher.errors import NoModelAnswerError, VacancyParsingError
+from job_matcher.parser import VacancyParser
+from job_matcher.settings import Settings
 from job_matcher.vacancy import Grade, Salary, Vacancy, WorkFormat
 
 URL = "/api/vacancies/parse"
 
 
 class FakeParser:
-    """Returns `vacancy` for every text and keeps the texts."""
+    """Returns `vacancy` for every text, or raises `error` if it is set, and keeps the texts."""
 
     def __init__(self) -> None:
         self.vacancy = Vacancy(
@@ -22,10 +29,13 @@ class FakeParser:
             nice_to_have_skills=[],
             languages=[],
         )
+        self.error: Exception | None = None
         self.texts: list[str] = []
 
     async def parse(self, vacancy_text: str) -> Vacancy:
         self.texts.append(vacancy_text)
+        if self.error is not None:
+            raise self.error
         return self.vacancy
 
 
@@ -33,6 +43,7 @@ class FakeParser:
 def parser() -> Iterator[FakeParser]:
     fake = FakeParser()
     app.dependency_overrides[get_parser] = lambda: fake
+    app.dependency_overrides[get_settings] = Settings
     yield fake
     app.dependency_overrides.clear()
 
@@ -79,18 +90,130 @@ async def test_text_reaches_the_parser_unchanged(client: httpx2.AsyncClient, par
     assert parser.texts == [text]
 
 
+def problem(status: int, title: str, detail: str, **extra: Any) -> dict[str, Any]:
+    return {"type": "about:blank", "title": title, "status": status, "detail": detail, **extra}
+
+
+def assert_problem(response: httpx2.Response, expected: dict[str, Any]) -> None:
+    assert response.status_code == expected["status"]
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json() == expected
+
+
 @pytest.mark.parametrize(
-    "body",
-    ['{"text": ""}', '{"text": " \\n"}', f'{{"text": "{"a" * 50_001}"}}', '{"text": null}', "{}", "{broken", ""],
+    ("body", "error"),
+    [
+        ('{"text": ""}', "text: must not be blank"),
+        ('{"text": " \\n"}', "text: must not be blank"),
+        (f'{{"text": "{"a" * 50_001}"}}', "text: String should have at most 50000 characters"),
+        ('{"text": null}', "text: Input should be a valid string"),
+        ("{}", "text: Field required"),
+        ("{broken", "(request): JSON decode error"),
+        ("", "(request): Field required"),
+    ],
     ids=["empty", "blank", "too long", "null", "missing", "broken json", "no body"],
 )
-async def test_invalid_request_never_reaches_the_parser(
-    client: httpx2.AsyncClient, parser: FakeParser, body: str
+async def test_invalid_request_is_400_and_never_reaches_the_parser(
+    client: httpx2.AsyncClient, parser: FakeParser, body: str, error: str
 ) -> None:
     response = await client.post(URL, content=body, headers={"Content-Type": "application/json"})
 
-    assert response.is_client_error
+    assert_problem(response, problem(400, "Bad Request", "Invalid request content.", errors=[error]))
     assert parser.texts == []
+
+
+async def test_invalid_answer_is_422_with_its_errors(client: httpx2.AsyncClient, parser: FakeParser) -> None:
+    errors = ["requiredSkills[2]: must not be blank", "title: must not be blank"]
+    parser.error = VacancyParsingError(errors)
+
+    response = await client.post(URL, json={"text": "vacancy"})
+
+    detail = "The model's answer was still invalid after one correction attempt."
+    assert_problem(response, problem(422, "Vacancy could not be parsed", detail, errors=errors))
+
+
+MODEL_REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+
+
+@pytest.mark.parametrize(
+    ("error", "extra"),
+    [
+        (
+            APIStatusError("slow down", response=httpx2.Response(429, request=MODEL_REQUEST), body=None),
+            {"providerStatus": 429},
+        ),
+        (APIConnectionError(request=MODEL_REQUEST), {}),
+        (APITimeoutError(request=MODEL_REQUEST), {}),
+    ],
+    ids=["status", "connection", "timeout"],
+)
+async def test_provider_error_is_502_and_logged(
+    client: httpx2.AsyncClient,
+    parser: FakeParser,
+    caplog: pytest.LogCaptureFixture,
+    error: APIError,
+    extra: dict[str, Any],
+) -> None:
+    parser.error = error
+
+    response = await client.post(URL, json={"text": "vacancy"})
+
+    detail = "The language model provider failed to answer."
+    assert_problem(response, problem(502, "Language model provider error", detail, **extra))
+    [record] = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert record.exc_info
+    assert record.exc_info[1] is error
+
+
+async def test_missing_answer_is_502_and_logged(
+    client: httpx2.AsyncClient, parser: FakeParser, caplog: pytest.LogCaptureFixture
+) -> None:
+    parser.error = NoModelAnswerError("stop_reason: refusal")
+
+    response = await client.post(URL, json={"text": "vacancy"})
+
+    detail = "The language model returned no usable answer."
+    assert_problem(response, problem(502, "Language model provider error", detail))
+    assert "stop_reason: refusal" in caplog.text
+
+
+async def test_deadline_is_504_and_cancels_the_model_call(client: httpx2.AsyncClient) -> None:
+    outcomes: list[str] = []
+
+    async def never_answer(_: httpx2.Request) -> httpx2.Response:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            outcomes.append("cancelled")
+            raise
+        raise AssertionError("unreachable")
+
+    settings = Settings(request_timeout=0.05)
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(never_answer))
+    model_client = AsyncAnthropic(api_key="test", http_client=http_client)
+    app.dependency_overrides[get_parser] = lambda: VacancyParser(model_client, settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    async with asyncio.timeout(5):
+        response = await client.post(URL, json={"text": "vacancy"})
+
+    assert_problem(response, problem(504, "Language model timeout", "The language model didn't answer in time."))
+    assert outcomes == ["cancelled"]
+
+
+async def test_health_does_not_use_the_parser(client: httpx2.AsyncClient, parser: FakeParser) -> None:
+    response = await client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "UP"}
+    assert parser.texts == []
+
+
+async def test_documentation_lists_the_error_statuses(client: httpx2.AsyncClient) -> None:
+    schema = (await client.get("/openapi.json")).json()
+
+    assert set(schema["paths"][URL]["post"]["responses"]) == {"200", "400", "422", "502", "504"}
+    assert "HTTPValidationError" not in schema["components"]["schemas"]
 
 
 async def test_startup_creates_the_parser_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,6 +222,7 @@ async def test_startup_creates_the_parser_from_the_environment(monkeypatch: pyte
     monkeypatch.setenv("ANTHROPIC_TIMEOUT", "5")
 
     async with app.router.lifespan_context(app):
+        assert app.state.settings == Settings.from_env()
         parser = app.state.parser
         assert parser._settings.model == "test-model"
         assert parser._client.timeout == 5

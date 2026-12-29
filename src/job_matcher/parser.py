@@ -10,7 +10,7 @@ from anthropic.types import Message, MessageParam, OutputConfigParam
 from pydantic import ValidationError
 
 from job_matcher import prompts
-from job_matcher.errors import NoModelAnswerError, VacancyParsingError
+from job_matcher.errors import NoModelAnswerError, VacancyParsingError, format_error
 from job_matcher.settings import Settings
 from job_matcher.vacancy import Vacancy
 
@@ -62,17 +62,8 @@ def _vacancy_message(vacancy_text: str) -> MessageParam:
     return {"role": "user", "content": prompts.vacancy_parse_user(vacancy_text)}
 
 
-def _format_path(location: tuple[int | str, ...]) -> str:
-    """Write the path as `requiredSkills[2]` or `salary.currency`; the whole answer is `(response)`."""
-    path = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in location)
-    return path.removeprefix(".") or "(response)"
-
-
 def _format_errors(error: ValidationError) -> list[str]:
-    """Return sorted `path: message` lines without the prefix Pydantic puts before a validator's own message."""
-    return sorted(
-        f"{_format_path(details['loc'])}: {details['msg'].removeprefix('Value error, ')}" for details in error.errors()
-    )
+    return sorted(format_error(details["loc"], details["msg"], root="(response)") for details in error.errors())
 
 
 def _read_answer(message: Message) -> _Answer:
