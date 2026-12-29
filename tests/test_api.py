@@ -6,6 +6,7 @@ from typing import Any
 import httpx2
 import pytest
 from anthropic import APIConnectionError, APIError, APIStatusError, APITimeoutError, AsyncAnthropic
+from anthropic.types import Message, TextBlock, Usage
 from pydantic import ValidationError
 
 from job_matcher.api import app, get_parser, get_settings
@@ -229,6 +230,35 @@ async def test_startup_creates_the_parser_from_the_environment(monkeypatch: pyte
         assert not parser._client.is_closed()
 
     assert parser._client.is_closed()
+
+
+async def test_request_goes_through_the_whole_application(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the HTTP connection to Anthropic is replaced."""
+    vacancy = FakeParser().vacancy
+    answer = Message(
+        id="msg_test",
+        type="message",
+        role="assistant",
+        model="test",
+        content=[TextBlock(type="text", text=vacancy.model_dump_json(by_alias=True))],
+        stop_reason="end_turn",
+        usage=Usage(input_tokens=1, output_tokens=1),
+    )
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=answer.model_dump(mode="json")))
+
+    def create_client(timeout: float) -> AsyncAnthropic:
+        return AsyncAnthropic(api_key="test", timeout=timeout, http_client=httpx2.AsyncClient(transport=transport))
+
+    monkeypatch.setattr("job_matcher.api.AsyncAnthropic", create_client)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        response = await client.post(URL, json={"text": "vacancy"})
+
+    assert response.status_code == 200
+    assert response.json() == vacancy.model_dump(mode="json", by_alias=True)
 
 
 async def test_invalid_setting_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
