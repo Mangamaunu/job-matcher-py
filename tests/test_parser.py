@@ -2,11 +2,11 @@ import json
 import logging
 from typing import Any
 
-import httpx2
 import pytest
-from anthropic import AsyncAnthropic, transform_schema
-from anthropic.types import ContentBlock, Message, StopReason, TextBlock, ThinkingBlock, Usage
+from anthropic import transform_schema
+from anthropic.types import Message, StopReason
 
+from fake_anthropic import FakeApi, model_message
 from job_matcher import prompts
 from job_matcher.errors import NoModelAnswerError, VacancyParsingError
 from job_matcher.parser import Attempt, AttemptResult, ParseReport, VacancyParser, _read_answer, _vacancy_message
@@ -24,32 +24,6 @@ VALID_FIELDS: dict[str, Any] = {
 VALID_TEXT = json.dumps(VALID_FIELDS)
 
 
-def model_message(*texts: str, stop_reason: StopReason = "end_turn") -> Message:
-    content: list[ContentBlock] = [ThinkingBlock(type="thinking", thinking="", signature="test")]
-    content += [TextBlock(type="text", text=text) for text in texts]
-    return Message(
-        id="msg_test",
-        type="message",
-        role="assistant",
-        model="test",
-        content=content,
-        stop_reason=stop_reason,
-        usage=Usage(input_tokens=1, output_tokens=1),
-    )
-
-
-class FakeApi:
-    """Returns the queued answers in order and keeps the request bodies."""
-
-    def __init__(self) -> None:
-        self.answers: list[Message] = []
-        self.requests: list[dict[str, Any]] = []
-
-    def __call__(self, request: httpx2.Request) -> httpx2.Response:
-        self.requests.append(json.loads(request.content))
-        return httpx2.Response(200, json=self.answers.pop(0).model_dump(mode="json"))
-
-
 @pytest.fixture
 def api() -> FakeApi:
     return FakeApi()
@@ -57,9 +31,7 @@ def api() -> FakeApi:
 
 @pytest.fixture
 def parser(api: FakeApi) -> VacancyParser:
-    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(api))
-    client = AsyncAnthropic(api_key="test", http_client=http_client, max_retries=0)
-    return VacancyParser(client, Settings(model="test-model", max_tokens=123))
+    return VacancyParser(api.client(), Settings(model="test-model", max_tokens=123))
 
 
 def test_vacancy_message_is_the_rendered_user_prompt() -> None:

@@ -6,9 +6,9 @@ from typing import Any
 import httpx2
 import pytest
 from anthropic import APIConnectionError, APIError, APIStatusError, APITimeoutError, AsyncAnthropic
-from anthropic.types import Message, TextBlock, Usage
 from pydantic import ValidationError
 
+from fake_anthropic import FakeApi, model_message
 from job_matcher.api import app, get_parser, get_settings
 from job_matcher.errors import NoModelAnswerError, VacancyParsingError
 from job_matcher.parser import VacancyParser
@@ -235,21 +235,8 @@ async def test_startup_creates_the_parser_from_the_environment(monkeypatch: pyte
 async def test_request_goes_through_the_whole_application(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only the HTTP connection to Anthropic is replaced."""
     vacancy = FakeParser().vacancy
-    answer = Message(
-        id="msg_test",
-        type="message",
-        role="assistant",
-        model="test",
-        content=[TextBlock(type="text", text=vacancy.model_dump_json(by_alias=True))],
-        stop_reason="end_turn",
-        usage=Usage(input_tokens=1, output_tokens=1),
-    )
-    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=answer.model_dump(mode="json")))
-
-    def create_client(timeout: float) -> AsyncAnthropic:
-        return AsyncAnthropic(api_key="test", timeout=timeout, http_client=httpx2.AsyncClient(transport=transport))
-
-    monkeypatch.setattr("job_matcher.api.AsyncAnthropic", create_client)
+    api = FakeApi(model_message(vacancy.model_dump_json(by_alias=True)))
+    monkeypatch.setattr("job_matcher.api.AsyncAnthropic", lambda timeout: api.client())
 
     async with (
         app.router.lifespan_context(app),
